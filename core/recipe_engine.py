@@ -9,112 +9,106 @@ import pandas as pd
 def apply_recipe_steps(
     df: pd.DataFrame, steps: list[dict[str, Any]]
 ) -> tuple[pd.DataFrame, list[dict[str, Any]]]:
-    """Apply a sequence of deterministic cleaning/transformation steps to a DataFrame.
-
-    Supported step types:
-    - {"op": "drop_duplicates"}
-    - {"op": "drop_missing_rows", "columns": [...] | None}
-    - {"op": "impute_numeric", "strategy": "median" | "mean" | "zero", "columns": [...] | None}
-    - {"op": "impute_categorical", "fill_value": "Unknown", "columns": [...] | None}
-    - {"op": "clip_iqr_outliers", "multiplier": 1.5, "columns": [...] | None}
-    - {"op": "drop_columns", "columns": [...]}
-    """
-    working = df.copy()
+    """Execute deterministic transformation steps and return (cleaned_df, audit_log)."""
+    work = df.copy()
     applied_log: list[dict[str, Any]] = []
 
     for step in steps:
-        op = step.get("op")
-        rows_before = int(len(working))
-        cols_before = int(len(working.columns))
-        missing_before = int(working.isna().sum().sum())
+        op = step.get("op", "").strip()
 
         if op == "drop_duplicates":
-            working = working.drop_duplicates().reset_index(drop=True)
-            summary = f"Removed {rows_before - len(working)} duplicate rows."
-
-        elif op == "drop_missing_rows":
-            target_cols = step.get("columns")
-            working = working.dropna(subset=target_cols).reset_index(drop=True)
-            summary = f"Dropped {rows_before - len(working)} rows with missing values."
+            before = len(work)
+            work = work.drop_duplicates().reset_index(drop=True)
+            removed = before - len(work)
+            applied_log.append(
+                {
+                    "op": op,
+                    "params": {},
+                    "summary": f"Removed {removed} duplicate rows ({before} -> {len(work)} rows).",
+                }
+            )
 
         elif op == "impute_numeric":
             strategy = step.get("strategy", "median")
-            num_cols = step.get("columns") or working.select_dtypes(include=[np.number]).columns.tolist()
-            imputed_cols: list[str] = []
+            num_cols = list(work.select_dtypes(include=[np.number]).columns)
+            filled_total = 0
             for col in num_cols:
-                if col not in working.columns:
-                    continue
-                s = pd.to_numeric(working[col], errors="coerce")
-                if s.isna().sum() == 0:
-                    continue
-                if strategy == "mean":
-                    fill_val = float(s.mean())
-                elif strategy == "zero":
-                    fill_val = 0.0
-                else:
-                    fill_val = float(s.median())
-                working[col] = s.fillna(fill_val)
-                imputed_cols.append(str(col))
-            summary = f"Imputed ({strategy}) numeric nulls in: {', '.join(imputed_cols) or 'none'}."
+                nulls = int(work[col].isna().sum())
+                if nulls > 0:
+                    fill_val = (
+                        float(work[col].mean())
+                        if strategy == "mean"
+                        else float(work[col].median())
+                    )
+                    if not np.isnan(fill_val):
+                        work[col] = work[col].fillna(round(fill_val, 4))
+                        filled_total += nulls
+            applied_log.append(
+                {
+                    "op": op,
+                    "params": {"strategy": strategy},
+                    "summary": f"Imputed {filled_total} numeric nulls across {len(num_cols)} columns using {strategy}.",
+                }
+            )
 
         elif op == "impute_categorical":
-            fill_val = str(step.get("fill_value", "Unknown"))
-            cat_cols = (
-                step.get("columns")
-                or working.select_dtypes(include=["object", "string", "category"]).columns.tolist()
-            )
-            imputed_cols = []
+            fill_value = str(step.get("fill_value", "Unknown"))
+            cat_cols = [
+                c for c in work.columns if c not in work.select_dtypes(include=[np.number]).columns
+            ]
+            filled_total = 0
             for col in cat_cols:
-                if col not in working.columns:
-                    continue
-                if working[col].isna().sum() == 0:
-                    continue
-                working[col] = working[col].fillna(fill_val)
-                imputed_cols.append(str(col))
-            summary = f"Filled categorical nulls with '{fill_val}' in: {', '.join(imputed_cols) or 'none'}."
+                nulls = int(work[col].isna().sum())
+                if nulls > 0:
+                    work[col] = work[col].fillna(fill_value)
+                    filled_total += nulls
+            applied_log.append(
+                {
+                    "op": op,
+                    "params": {"fill_value": fill_value},
+                    "summary": f"Filled {filled_total} categorical nulls with '{fill_value}'.",
+                }
+            )
 
         elif op == "clip_iqr_outliers":
-            multiplier = float(step.get("multiplier", 1.5))
-            num_cols = step.get("columns") or working.select_dtypes(include=[np.number]).columns.tolist()
+            mult = float(step.get("multiplier", 1.5))
+            num_cols = list(work.select_dtypes(include=[np.number]).columns)
             clipped_total = 0
             for col in num_cols:
-                if col not in working.columns:
+                s = work[col].dropna()
+                if s.empty:
                     continue
-                s = pd.to_numeric(working[col], errors="coerce")
-                non_null = s.dropna()
-                if len(non_null) < 4:
-                    continue
-                q1 = float(non_null.quantile(0.25))
-                q3 = float(non_null.quantile(0.75))
+                q1, q3 = float(s.quantile(0.25)), float(s.quantile(0.75))
                 iqr = q3 - q1
-                if iqr == 0.0:
+                if iqr <= 0:
                     continue
-                lower = q1 - multiplier * iqr
-                upper = q3 + multiplier * iqr
-                clipped_total += int(((s < lower) | (s > upper)).sum())
-                working[col] = s.clip(lower=lower, upper=upper)
-            summary = f"Clipped {clipped_total} outlier cells using {multiplier}x IQR."
+                low, high = q1 - mult * iqr, q3 + mult * iqr
+                outside = int(((work[col] < low) | (work[col] > high)).sum())
+                if outside > 0:
+                    work[col] = work[col].clip(lower=round(low, 4), upper=round(high, 4))
+                    clipped_total += outside
+            applied_log.append(
+                {
+                    "op": op,
+                    "params": {"multiplier": mult},
+                    "summary": f"Winsorized {clipped_total} extreme values to [{mult}x IQR] bounds.",
+                }
+            )
 
-        elif op == "drop_columns":
-            drop_cols = [c for c in (step.get("columns") or []) if c in working.columns]
-            working = working.drop(columns=drop_cols)
-            summary = f"Dropped columns: {', '.join(drop_cols) or 'none'}."
+        elif op == "trim_strings":
+            str_cols = list(work.select_dtypes(include=["object", "string"]).columns)
+            for col in str_cols:
+                mask = work[col].notna()
+                work.loc[mask, col] = work.loc[mask, col].astype(str).str.strip()
+            applied_log.append(
+                {
+                    "op": op,
+                    "params": {},
+                    "summary": f"Trimmed leading/trailing whitespace across {len(str_cols)} text columns.",
+                }
+            )
 
         else:
-            raise ValueError(f"Unsupported recipe operation: {op}")
+            raise ValueError(f"Unsupported recipe operation: '{op}'")
 
-        applied_log.append(
-            {
-                "op": op,
-                "params": {k: v for k, v in step.items() if k != "op"},
-                "rows_before": rows_before,
-                "rows_after": int(len(working)),
-                "cols_before": cols_before,
-                "cols_after": int(len(working.columns)),
-                "missing_before": missing_before,
-                "missing_after": int(working.isna().sum().sum()),
-                "summary": summary,
-            }
-        )
-
-    return working, applied_log
+    return work, applied_log
